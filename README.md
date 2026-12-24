@@ -90,6 +90,9 @@ hive-link inbox                                  messages from peers pinned with
    - reads the inboxes;
    - pings each peer every 5 minutes;
    - posts once to thread `hive-link` when a peer has been quiet for 20 minutes, and once when it is back.
+   - keeps what it couldn't handle yet: files over the rate limit stay in the inbox for a later round, and a message it had accepted when it stopped is posted at the next start.
+
+   `install` says so when the service doesn't start.
 4. On the receiving side, set the grant you mean to give, for example a standing `diag` grant for your hub.
 
 The listener binds loopback only. The module refuses any other address: opening a machine to the network is not this module's decision.

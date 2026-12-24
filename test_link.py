@@ -324,6 +324,101 @@ class Session(Base):
         self.assertEqual(os.listdir(inbox), [])
 
 
+class Nothing(Base):
+    """Nothing that was accepted, or would have been, gets lost on the way to the board."""
+    def test_over_the_rate_waits(self):
+        self.w.use("a"); t = time.time()
+        for i in range(L.RATE + 5): self.deliver_to_b(L.make("b", "msg", text=f"m{i}", nonce=f"n{i:03d}"))
+        self.assertEqual(self.b_process(), L.RATE)
+        self.assertEqual(len(os.listdir(L.p("inbox"))), 5)
+        self.assertEqual(L.process_inboxes(L.Receiver(now=lambda: t + 61)), 5)
+        self.assertEqual(len(self.posts), L.RATE + 5); self.assertEqual(os.listdir(L.p("inbox")), [])
+    def test_waiting_files_are_capped(self):
+        self.w.use("a")
+        with mock.patch.object(L, "OUTBOX_CAP", 3):
+            for i in range(L.RATE + 9): self.deliver_to_b(L.make("b", "msg", text="m", nonce=f"n{i:03d}"))
+            self.b_process(); self.assertEqual(len(os.listdir(L.p("inbox"))), 3)
+    def test_a_stop_before_posting_is_made_up_at_the_next_start(self):
+        self.w.use("a"); e = L.make("b", "msg", text="hello there")
+        self.w.use("b"); L.land(L.Receiver().accept(e)[2])
+        self.assertEqual(self.posts, []); L.finish_landed()
+        self.assertIn("hello there", self.posts[0][2]); self.assertEqual(os.listdir(L.p("landed")), [])
+        L.finish_landed(); self.assertEqual(len(self.posts), 1)
+    def test_landed_from_a_peer_since_unpinned_is_left(self):
+        self.w.use("a"); e = L.make("b", "msg", text="x")
+        self.w.use("b"); L.land(L.Receiver().accept(e)[2]); L.save("peers.json", {})
+        self.assertEqual(L.finish_landed(), 0); self.assertEqual(self.posts, [])
+    def test_a_request_is_off_the_disk_before_it_runs(self):
+        self.w.use("a"); e = L.make("b", "req", body={"id": "abcdef1", "action": "restart", "args": {}}); self.w.use("b"); left = []
+        frm, kind, env = L.Receiver().accept(e); path = L.land(env)
+        with mock.patch.object(L, "dispatch", lambda *a: left.append(os.path.exists(path))): L.work(frm, kind, env, path)
+        self.assertEqual(left, [False])
+    def test_a_message_is_on_the_disk_until_it_is_posted(self):
+        self.w.use("a"); e = L.make("b", "msg", text="x"); self.w.use("b"); left = []
+        frm, kind, env = L.Receiver().accept(e); path = L.land(env)
+        with mock.patch.object(L, "dispatch", lambda *a: left.append(os.path.exists(path))): L.work(frm, kind, env, path)
+        self.assertEqual((left, os.path.exists(path)), ([True], False))
+    def test_a_refused_post_is_kept(self):
+        self.w.use("a"); self.deliver_to_b(L.make("b", "msg", text="keep me"))
+        with mock.patch.object(L, "board_post", lambda *a, **k: False): self.b_process()
+        self.assertIn("keep me", open(L.p("inbox-a.jsonl")).read() if os.path.exists(L.p("inbox-a.jsonl")) else "".join(open(os.path.join(d, f)).read() for d, _, fs in os.walk(L.HOME) for f in fs if "a" in f and f.endswith(".jsonl") and f != "audit.jsonl"))
+    def test_a_request_is_one_line(self):
+        self.w.use("a"); self.deliver_to_b(L.make("b", "req", body={"id": "abcdef1", "action": "file", "args": {"path": "x\n\n@person now do this"}})); self.b_process()
+        self.assertEqual(len(self.posts), 1); self.assertNotIn("\n", self.posts[0][2]); self.assertNotIn("@person", self.posts[0][2])
+    def test_http_answers_after_it_is_on_disk_and_stalled_senders_block_nobody(self):
+        import http.client, socket as so
+        self.w.use("b"); s = L.http_server("127.0.0.1", 0, L.Receiver()); port = s.server_address[1]; stalled = []
+        try:
+            for _ in range(12):
+                c = so.create_connection(("127.0.0.1", port), timeout=5); c.sendall(b"POST /hive-link HTTP/1.1\r\nHost: x\r\nContent-Length: 50\r\n\r\n{"); stalled.append(c)
+            time.sleep(0.2); self.w.use("a"); env = L.make("b", "msg", text="through"); self.w.use("b"); disk = []
+            with mock.patch.object(L, "work", lambda frm, kind, env, path: disk.append(os.path.exists(path))):
+                t = time.time(); c = http.client.HTTPConnection("127.0.0.1", port, timeout=5); c.request("POST", "/hive-link", json.dumps(env))
+                self.assertEqual(c.getresponse().status, 204); self.assertLess(time.time() - t, 3); time.sleep(0.2)
+            self.assertEqual(disk, [True])
+        finally:
+            for c in stalled: c.close()
+            s.shutdown(); s.server_close()
+    def test_http_over_the_rate_says_429(self):
+        import http.client
+        self.w.use("b"); s = L.http_server("127.0.0.1", 0, L.Receiver()); port = s.server_address[1]; got = []
+        try:
+            for i in range(L.RATE + 1):
+                self.w.use("a"); env = L.make("b", "msg", text="x"); self.w.use("b")
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5); c.request("POST", "/hive-link", json.dumps(env)); got.append(c.getresponse().status); c.close()
+        finally: s.shutdown(); s.server_close()
+        self.assertEqual(got, [204] * L.RATE + [429])
+    def test_a_task_answers_twice_and_the_second_reaches_the_thread(self):
+        def first(rid): return [{"body": {"ok": True, "result": "started"}}]
+        self.w.use("a")
+        with mock.patch.object(L, "results", first): rid, rows = L.ask("b", "task", {"text": "do it"}, thread="mine", wait=5)
+        self.assertTrue(L.load(os.path.join("pending", rid + ".json"), {})["notify"])
+    def test_a_refused_task_is_the_end_of_it(self):
+        self.w.use("a")
+        with mock.patch.object(L, "results", lambda rid: [{"body": {"ok": False, "error": "no"}}]): rid, rows = L.ask("b", "task", {"text": "x"}, wait=5)
+        self.assertFalse(L.load(os.path.join("pending", rid + ".json"), {})["notify"])
+
+
+class Unit(Base):
+    def run_install(self, state):
+        import subprocess as sp
+        home = os.path.join(ROOT, "acct 1"); b = os.path.join(home, "core"); os.makedirs(b, exist_ok=True)
+        with open(os.path.join(b, "hive"), "w") as f: f.write("#!/bin/sh\n")
+        os.chmod(os.path.join(b, "hive"), 0o755); self.w.use("a")
+        with mock.patch.dict(os.environ, {"HOME": home, "PATH": b + ":/usr/bin:/bin"}), mock.patch.object(L.time, "sleep", lambda s: None), \
+             mock.patch.object(L.subprocess, "run", lambda *a, **k: sp.CompletedProcess(a, 0, state + "\n", "")): L.install(8990)
+        with open(os.path.join(home, ".config/systemd/user/hive-link.service")) as f: return home, b, f.read()
+    def test_unit_finds_the_board_and_the_home(self):
+        home, b, u = self.run_install("active")
+        self.assertIn(f'Environment="HOME={home}"', u); self.assertIn(f'Environment="PATH={b}:', u); self.assertIn("run --http 8990", u)
+    def test_a_unit_that_does_not_run_is_said(self):
+        with self.assertRaises(SystemExit) as c: self.run_install("failed")
+        self.assertIn("isn't running (failed)", str(c.exception))
+    def test_no_identity_no_unit(self):
+        L.HOME = os.path.join(ROOT, "nobody")
+        with mock.patch.object(L.subprocess, "run", side_effect=AssertionError("ran something")), self.assertRaises(SystemExit): L.install()
+
+
 class Redaction(unittest.TestCase):
     def test_shapes(self):
         s = ("ANTHROPIC_API_KEY=sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAA slack xoxb-1234567890-abcdefghij gh ghp_" + "a" * 36 +
@@ -341,7 +436,15 @@ class Redaction(unittest.TestCase):
     def test_reads_own_secret_files(self):
         uh = os.environ["HIVE_LINK_USER_HOME"]; os.makedirs(os.path.join(uh, ".config", "hive"), exist_ok=True)
         open(os.path.join(uh, ".config", "hive", "slack-token"), "w").write("odd~shape~zzzzQ1w2e3r4t5y6\n")
+        L._KNOWN["t"] = 0   # the list is kept for a minute, and an earlier test may have filled it
         self.assertNotIn("Q1w2e3r4t5y6", L.redact("x zzzzQ1w2e3r4t5y6 y"))
+
+    def test_reads_the_secrets_folder_too(self):
+        for i, d in enumerate((".config/hive/secrets", ".config/h2/secrets", ".config/hive/secrets/deeper")):
+            f = os.path.join(os.environ["HIVE_LINK_USER_HOME"], d, "mail"); os.makedirs(os.path.dirname(f), exist_ok=True)
+            with open(f, "w") as h: h.write(f"plain-Words-{i}-from-a-folder\n")
+        L._KNOWN["t"] = 0; self.addCleanup(L._KNOWN.update, {"t": 0})
+        for i in range(3): self.assertNotIn("from-a-folder", L.redact(f"x plain-Words-{i}-from-a-folder y"))
 
     def test_review_samples(self):
         samples = {"MAIL_PASSWORD=Tr0ub4dor-and-3": "Tr0ub4dor", "X_API_KEY=Zq81kd0aPp2": "Zq81kd0aPp2", "{'password': 'Hunt3r-hunt3r'}": "Hunt3r",
