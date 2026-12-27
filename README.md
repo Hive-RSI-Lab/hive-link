@@ -1,6 +1,6 @@
 # hive-link
 
-Lets Hives talk to each other. It does three things:
+Lets [Hives](https://github.com/ihsan-sa/hive) talk to each other. A Hive is a team of AI agents that runs on your own computer, and the software is open source. It does three things:
 
 - It carries **signed messages**.
 - It runs **support sessions**: one Hive asks another for diagnostics or an admin step. The Hive receiving the request runs it only under a grant it has set for the asker itself.
